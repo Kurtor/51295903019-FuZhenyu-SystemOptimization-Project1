@@ -1,0 +1,723 @@
+diff --git a/bolt/docs/BOLTAArch64OptimizationStatus.md b/bolt/docs/BOLTAArch64OptimizationStatus.md
+index 8567e48af..47b53b1a4 100644
+--- a/bolt/docs/BOLTAArch64OptimizationStatus.md
++++ b/bolt/docs/BOLTAArch64OptimizationStatus.md
+@@ -76,6 +76,9 @@ an error or perform no transformation.
+ * - Flag
+   - Optimization
+   - Notes
++* - `--aarch64-reuse-adrp`
++  - Reuse a data page address within a basic block
++  - Requires ELF relocation mode. Only stable data pages and proven register uses qualify.
+ * - `--inline-memcpy`
+   - Inline fixed-size `memcpy` calls
+   - Only applies when the copy size is a known constant; AArch64 skips sizes over 64 bytes.
+diff --git a/bolt/docs/CommandLineArgumentReference.md b/bolt/docs/CommandLineArgumentReference.md
+index 0228b6694..900c63198 100644
+--- a/bolt/docs/CommandLineArgumentReference.md
++++ b/bolt/docs/CommandLineArgumentReference.md
+@@ -393,6 +393,10 @@
+ 
+ ### BOLT optimization options:
+ 
++- `--aarch64-reuse-adrp`
++
++  Reuse available AArch64 data page addresses within basic blocks
++
+ - `--align-blocks`
+ 
+   Align basic blocks
+diff --git a/bolt/include/bolt/Passes/AArch64AdrpReuse.h b/bolt/include/bolt/Passes/AArch64AdrpReuse.h
+new file mode 100644
+index 000000000..77b463b54
+--- /dev/null
++++ b/bolt/include/bolt/Passes/AArch64AdrpReuse.h
+@@ -0,0 +1,28 @@
++//===- bolt/Passes/AArch64AdrpReuse.h ---------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_AARCH64ADRPREUSE_H
++#define BOLT_PASSES_AARCH64ADRPREUSE_H
++
++#include "bolt/Passes/BinaryPasses.h"
++
++namespace llvm {
++namespace bolt {
++
++/// Eliminate repeated materializations of stable data pages in a basic block.
++class AArch64AdrpReuse : public BinaryFunctionPass {
++public:
++  AArch64AdrpReuse() : BinaryFunctionPass(false) {}
++  const char *getName() const override { return "aarch64-reuse-adrp"; }
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Passes/AArch64AdrpReuse.cpp b/bolt/lib/Passes/AArch64AdrpReuse.cpp
+new file mode 100644
+index 000000000..c5026d56e
+--- /dev/null
++++ b/bolt/lib/Passes/AArch64AdrpReuse.cpp
+@@ -0,0 +1,221 @@
++//===- bolt/Passes/AArch64AdrpReuse.cpp -----------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/AArch64AdrpReuse.h"
++#include "bolt/Core/ParallelUtilities.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include <atomic>
++#include <iterator>
++#include <optional>
++#include <utility>
++
++namespace llvm {
++namespace bolt {
++
++/// Compare the actual data pages, not symbol names or encoded PC deltas.
++/// ADRP always uses 4 KiB pages, even on systems with larger OS pages.
++static std::optional<uint64_t> getDataPage(BinaryContext &BC,
++                                           const MCInst &Inst) {
++  const MCSymbol *Sym = BC.MIB->getTargetSymbol(Inst);
++  // Linker-defined symbols such as __hot_data_start may move even when
++  // their input BinaryData object has not been marked as moved.
++  if (!Sym || BC.forceSymbolRelocations(Sym->getName()))
++    return std::nullopt;
++  const BinaryData *BD = BC.getBinaryDataByName(Sym->getName());
++  if (!BD || BD->isAbsolute() || BD->isMoved())
++    return std::nullopt;
++  const BinaryData *Root = BD->getAtomicRoot();
++  if (Root->isJumpTable() || Root->isMoved())
++    return std::nullopt;
++
++  const BinarySection &Sec = BD->getSection();
++  StringRef Name = Sec.getName();
++  if ((Name != ".rodata" && Name != ".data" && Name != ".bss") ||
++      !Sec.isAllocatable() || Sec.isText() || Sec.isTLS() ||
++      Sec.isReordered() || Sec.getOutputName() != Name)
++    return std::nullopt;
++
++  const uint64_t Addr = BD->getAddress() + BC.MIB->getTargetAddend(Inst);
++  if (!Sec.containsAddress(Addr) || BC.getJumpTableContainingAddress(Addr))
++    return std::nullopt;
++  return Addr >> 12;
++}
++
++static bool isBarrier(const BinaryContext &BC, const MCInst &Inst) {
++  const MCPlusBuilder &MIB = *BC.MIB;
++  return MIB.isPseudo(Inst) || MIB.isCall(Inst) || MIB.isTerminator(Inst) ||
++         MIB.getInstLabel(Inst) ||
++         BC.MII->get(Inst.getOpcode()).hasUnmodeledSideEffects();
++}
++
++/// Both ADDs overwrite their bases. Put the page in the last destination
++/// so the first ADD need not destroy it. Keep the order of the two ADDs.
++///   ADRP X; ADD X, X, a; ADRP Y; ADD Y, Y, b
++///   ADRP X; ADRP Y; ADD X, X, a; ADD Y, Y, b
++///    -> ADRP Y; ADD X, Y, a; ADD Y, Y, b
++static bool foldPair(BinaryBasicBlock &BB, BinaryBasicBlock::iterator I,
++                     uint64_t Page, const BitVector &GPRs) {
++  if (BB.end() - I < 4)
++    return false;
++  BinaryContext &BC = BB.getFunction()->getBinaryContext();
++  const MCPlusBuilder &MIB = *BC.MIB;
++  auto Other = I + 2, Add = I + 1;
++  if (MIB.isADRP(*Add))
++    std::swap(Other, Add);
++  MCInst &Last = I[3];
++  if (!MIB.matchAdrpAddPair(*I, *Add) || !MIB.matchAdrpAddPair(*Other, Last))
++    return false;
++  const MCPhysReg X = I->getOperand(0).getReg();
++  const MCPhysReg Y = Other->getOperand(0).getReg();
++  if (X == Y || !GPRs.test(Y) || Add->getOperand(0).getReg() != X ||
++      Last.getOperand(0).getReg() != Y || isBarrier(BC, *Add) ||
++      isBarrier(BC, *Other) || isBarrier(BC, Last) ||
++      getDataPage(BC, *Other) != Page)
++    return false;
++
++  I->getOperand(0).setReg(Y);
++  Add->getOperand(1).setReg(Y);
++  BB.eraseInstruction(Other);
++  return true;
++}
++
++/// Find a single ADD use of the new page. The source must survive up to
++/// that use, and the temporary must be overwritten before any other use.
++static MCInst *findUse(BinaryBasicBlock &BB, BinaryBasicBlock::iterator I,
++                       MCPhysReg Source, BitVector &Regs) {
++  const BinaryContext &BC = BB.getFunction()->getBinaryContext();
++  const MCPlusBuilder &MIB = *BC.MIB;
++  const MCPhysReg Dst = I->getOperand(0).getReg();
++  auto Overwrites = [&](const MCInst &Inst) {
++    MCPhysReg From, To;
++    return MIB.isRegToRegMove(Inst, From, To) && To == Dst && From != Dst;
++  };
++
++  MCInst *Use = nullptr;
++  for (auto J = std::next(I); J != BB.end(); ++J) {
++    if (isBarrier(BC, *J))
++      return nullptr;
++    if (!Use && MIB.matchAdrpAddPair(*I, *J)) {
++      Use = &*J;
++      if (J->getOperand(0).getReg() == Dst)
++        return Use;
++      continue;
++    }
++    if (Use && Overwrites(*J))
++      return Use;
++    Regs.reset();
++    MIB.getTouchedRegs(*J, Regs);
++    if (Regs.test(Dst))
++      return nullptr;
++    if (!Use && Regs.test(Source)) {
++      Regs.reset();
++      MIB.getClobberedRegs(*J, Regs);
++      if (Regs.test(Source))
++        return nullptr;
++    }
++  }
++
++  // Only inspect the first instruction of a unique fall-through successor.
++  // Never propagate a page across an edge or modify the successor.
++  if (Use && BB.succ_size() == 1) {
++    const BinaryBasicBlock *Succ = BB.getFallthrough();
++    if (Succ && !Succ->empty() && Overwrites(*Succ->begin()))
++      return Use;
++  }
++  return nullptr;
++}
++
++Error AArch64AdrpReuse::runOnFunctions(BinaryContext &BC) {
++  const MCPlusBuilder &MIB = *BC.MIB;
++  BitVector GPRs(BC.MRI->getNumRegs());
++  MIB.getGPRegs(GPRs, /*IncludeAlias=*/false);
++  std::atomic<uint64_t> Same{0}, Forwarded{0}, Pairs{0}, Dynamic{0};
++
++  auto Work = [&](BinaryFunction &BF) {
++    BitVector Clobbered(GPRs.size());
++    for (BinaryBasicBlock &BB : BF) {
++      SmallVector<std::pair<MCPhysReg, uint64_t>, 4> Pages;
++      for (auto I = BB.begin(); I != BB.end();) {
++        MCInst &Inst = *I;
++        const bool IsAdrp = MIB.isADRP(Inst);
++        if ((!IsAdrp && Pages.empty()) || isBarrier(BC, Inst)) {
++          Pages.clear();
++          ++I;
++          continue;
++        }
++
++        std::optional<uint64_t> Page;
++        MCPhysReg Dst = 0;
++        if (IsAdrp) {
++          Dst = Inst.getOperand(0).getReg();
++          if (GPRs.test(Dst))
++            Page = getDataPage(BC, Inst);
++        }
++
++        if (Page) {
++          // Prefer a redundant definition over extending another live range.
++          MCPhysReg Source = 0;
++          for (const auto &[Reg, Value] : Pages) {
++            if (Value == *Page) {
++              Source = Reg;
++              if (Reg == Dst)
++                break;
++            }
++          }
++
++          // The ADD keeps its original low-part relocation.
++          if (Source == Dst) {
++            ++Same;
++          } else if (Source) {
++            if (MCInst *Use = findUse(BB, I, Source, Clobbered)) {
++              Use->getOperand(1).setReg(Source);
++              ++Forwarded;
++            } else {
++              Source = 0;
++            }
++          }
++          if (Source) {
++            Dynamic += BB.getKnownExecutionCount();
++            I = BB.eraseInstruction(I);
++            continue;
++          }
++          if (foldPair(BB, I, *Page, GPRs)) {
++            ++Pairs;
++            Dynamic += BB.getKnownExecutionCount();
++            Dst = Inst.getOperand(0).getReg();
++          }
++        }
++
++        // Include implicit defs, writeback and Wn/Xn aliases.
++        if (!Pages.empty()) {
++          Clobbered.reset();
++          MIB.getClobberedRegs(Inst, Clobbered);
++          llvm::erase_if(
++              Pages, [&](const auto &P) { return Clobbered.test(P.first); });
++        }
++        if (Page)
++          Pages.emplace_back(Dst, *Page);
++        ++I;
++      }
++    }
++  };
++
++  ParallelUtilities::runOnEachFunction(
++      BC, ParallelUtilities::SchedulingPolicy::SP_INST_LINEAR, Work,
++      [&](const BinaryFunction &BF) { return !shouldOptimize(BF); }, getName());
++
++  BC.outs() << "BOLT-INFO: removed " << Same + Forwarded + Pairs
++            << " redundant ADRP instructions (" << Same << " same register, "
++            << Forwarded << " forwarded, " << Pairs
++            << " paired), profiled executions: " << Dynamic << '\n';
++  return Error::success();
++}
++
++} // namespace bolt
++} // namespace llvm
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index a7514d4be..5c52a969f 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ add_llvm_library(LLVMBOLTPasses
++  AArch64AdrpReuse.cpp
+   AArch64RelaxationPass.cpp
+   Aligner.cpp
+   AllocCombiner.cpp
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b62..c920ca484 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "bolt/Rewrite/BinaryPassManager.h"
++#include "bolt/Passes/AArch64AdrpReuse.h"
+ #include "bolt/Passes/AArch64RelaxationPass.h"
+ #include "bolt/Passes/Aligner.h"
+ #include "bolt/Passes/AllocCombiner.h"
+@@ -130,6 +131,11 @@ static cl::opt<bool> PrintJTFootprintReduction(
+     cl::desc("print function after jt-footprint-reduction pass"), cl::Hidden,
+     cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> AArch64ReuseAdrp(
++    "aarch64-reuse-adrp",
++    cl::desc("reuse available AArch64 data page addresses within basic blocks"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> PrintAArch64Relaxation(
+     "print-adr-ldr-relaxation",
+     cl::desc("print functions after ADR/LDR Relaxation pass"), cl::Hidden,
+@@ -544,6 +550,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   if (BC.isAArch64()) {
+     Manager.registerPass(
+         std::make_unique<AArch64RelaxationPass>(PrintAArch64Relaxation));
++    Manager.registerPass(std::make_unique<AArch64AdrpReuse>(),
++                         opts::AArch64ReuseAdrp && BC.HasRelocations &&
++                             BC.isELF());
+ 
+     // Tighten branches according to offset differences between branch and
+     // targets. No extra instructions after this pass, otherwise we may have
+diff --git a/bolt/test/AArch64/adrp-reuse-cfi.s b/bolt/test/AArch64/adrp-reuse-cfi.s
+new file mode 100644
+index 000000000..ca8e6be1f
+--- /dev/null
++++ b/bolt/test/AArch64/adrp-reuse-cfi.s
+@@ -0,0 +1,46 @@
++## Removing one ADRP must move the unwind rows with the instructions.
++## Keep the second pair of page definitions separated by a CFI directive.
++# RUN: llvm-mc -filetype=obj -triple=aarch64-unknown-linux-gnu %s -o %t.o
++# RUN: ld.lld -q --no-relax -e _start %t.o -o %t.exe
++# RUN: llvm-bolt %t.exe -o %t.out --aarch64-reuse-adrp
++# RUN: llvm-objdump -d --no-show-raw-insn -j .text %t.out > %t.dump
++# RUN: llvm-dwarfdump --eh-frame %t.out >> %t.dump
++# RUN: FileCheck %s < %t.dump
++
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: ldr x0, [x9]
++# CHECK-NEXT: ldr x1, [x9, #0x8]
++# CHECK-NEXT: cbz x0,
++# CHECK-NEXT: [[#%x,ENTRY:]]: adrp x10,
++# CHECK-NEXT: ldr x2, [x10]
++# CHECK-NEXT: [[#%x,BARRIER:]]: adrp x10,
++# CHECK-NEXT: ldr x3, [x10, #0x8]
++# CHECK-NEXT: ret
++# CHECK: 0x[[#ENTRY]]: CFA=WSP: W19=W19
++# CHECK-NEXT: 0x[[#BARRIER]]: CFA=WSP: W19=W19, W20=W20
++
++.text
++.globl _start
++.type _start, %function
++_start:
++  .cfi_startproc
++  adrp x9, data
++  ldr x0, [x9, :lo12:data]
++  adrp x9, data+8
++  ldr x1, [x9, :lo12:data+8]
++  cbz x0, 1f
++  .cfi_register x19, x19
++  adrp x10, data
++  ldr x2, [x10, :lo12:data]
++  .cfi_register x20, x20
++  adrp x10, data+8
++  ldr x3, [x10, :lo12:data+8]
++1:
++  ret
++  .cfi_endproc
++.size _start, .-_start
++.section .rodata,"a",@progbits
++.p2align 12
++data:
++  .quad 1, 2
+diff --git a/bolt/test/AArch64/adrp-reuse-forward.s b/bolt/test/AArch64/adrp-reuse-forward.s
+new file mode 100644
+index 000000000..42d508568
+--- /dev/null
++++ b/bolt/test/AArch64/adrp-reuse-forward.s
+@@ -0,0 +1,91 @@
++## The temporary must be dead before it can be observed on any outgoing path.
++# RUN: llvm-mc -filetype=obj -triple aarch64-unknown-linux-gnu %s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q,--no-relax -static
++# RUN: llvm-bolt %t.exe -o %t.out --aarch64-reuse-adrp | FileCheck %s --check-prefix=COUNT
++# RUN: llvm-objdump -d -j .text %t.out | FileCheck %s
++
++# COUNT: removed 3 redundant ADRP instructions (1 same register, 2 forwarded, 0 paired)
++  .section .rodata,"a",@progbits
++  .p2align 12
++data:
++  .quad 0, 1, 2
++  .text
++  .globl _start
++  .type _start, %function
++_start:
++  cbz x3, .Ljoin
++# CHECK-LABEL: <_start>:
++# CHECK: adrp x0,
++# CHECK-NEXT: add x9, x0,
++# CHECK-NEXT: add x10, x0, #0x8
++# CHECK-NEXT: add x0, x0, #0x10
++# CHECK-NEXT: mov x1, x2
++  adrp x0, data
++  adrp x1, data+8
++  add x9, x0, :lo12:data
++  add x10, x1, :lo12:data+8
++  adrp x0, data+16
++  add x0, x0, :lo12:data+16
++.Ljoin:
++  mov x1, x2
++  ret
++  .size _start, .-_start
++
++  .type delayed, %function
++delayed:
++# CHECK-LABEL: <delayed>:
++# CHECK-NEXT: adrp x4,
++# CHECK-NEXT: mov x2, x3
++# CHECK-NEXT: add x5, x4, #0x8
++  adrp x4, data
++  adrp x5, data+8
++  mov x2, x3
++  add x5, x5, :lo12:data+8
++  ret
++  .size delayed, .-delayed
++
++  .type clobber, %function
++clobber:
++# CHECK-LABEL: <clobber>:
++# CHECK-NEXT: adrp x4,
++# CHECK-NEXT: adrp x5,
++# CHECK-NEXT: mov w4, w2
++# CHECK-NEXT: add x5, x5,
++  adrp x4, data
++  adrp x5, data+8
++  mov w4, w2
++  add x5, x5, :lo12:data+8
++  ret
++  .size clobber, .-clobber
++
++  .type live, %function
++live:
++  cbz x3, .Lread
++# CHECK-LABEL: <live>:
++# CHECK: adrp x4,
++# CHECK-NEXT: adrp x5,
++# CHECK-NEXT: add x6, x5,
++  adrp x4, data
++  adrp x5, data+8
++  add x6, x5, :lo12:data+8
++.Lread:
++  mov x0, x5
++  mov x5, x2
++  ret
++  .size live, .-live
++
++  .type fork, %function
++fork:
++# CHECK-LABEL: <fork>:
++# CHECK-NEXT: adrp x4,
++# CHECK-NEXT: adrp x5,
++# CHECK-NEXT: add x6, x5,
++  adrp x4, data
++  adrp x5, data+8
++  add x6, x5, :lo12:data+8
++  cbz x3, .Luse
++  mov x5, x2
++.Luse:
++  mov x0, x5
++  ret
++  .size fork, .-fork
+diff --git a/bolt/test/AArch64/adrp-reuse-moved.s b/bolt/test/AArch64/adrp-reuse-moved.s
+new file mode 100644
+index 000000000..b022a507b
+--- /dev/null
++++ b/bolt/test/AArch64/adrp-reuse-moved.s
+@@ -0,0 +1,64 @@
++## __hot_data_start and cold_item initially share a page. Only the former
++## follows the hot data. Their final pages must be materialized separately.
++# RUN: llvm-mc -filetype=obj -triple aarch64-unknown-linux-gnu %s -o %t.o
++# RUN: ld.lld -q --no-relax -e _start %t.o -o %t.exe
++# RUN: echo "4 _start 18 4 hot_item 0 100" > %t.fdata
++# RUN: llvm-bolt %t.exe -o %t.out --lite=0 --data=%t.fdata --hot-data \
++# RUN:   --reorder-data=.data --aarch64-reuse-adrp | FileCheck %s
++# RUN: llvm-objdump -d -j .text %t.out | FileCheck %s --check-prefix=CODE
++
++# CHECK: reorder-data: 100/100
++# CHECK: removed 0 redundant ADRP instructions
++# CODE-LABEL: <_start>:
++# CODE-NEXT: adrp x9,
++# CODE-NEXT: add x9, x9,
++# CODE-NEXT: adrp x10,
++# CODE-NEXT: add x10, x10,
++# CODE-NEXT: adrp x11,
++# CODE-NEXT: add x11, x11,
++
++.text
++.globl _start
++.type _start,%function
++_start:
++  adrp x9, cold_item
++  add x9, x9, :lo12:cold_item
++  adrp x10, __hot_data_start
++  add x10, x10, :lo12:__hot_data_start
++  adrp x11, hot_item
++  add x11, x11, :lo12:hot_item
++  ldr x12, [x11]
++  ldr x13, [x9]
++  add x14, x10, #16
++  cmp x14, x11
++  ccmp x10, x11, #4, ne
++  ccmp x11, x12, #0, eq
++  ccmp x13, #7, #0, eq
++  cset x0, ne
++  mov x8, #93
++  svc #0
++.size _start,.-_start
++
++.data
++.p2align 12
++.globl __hot_data_start
++.type __hot_data_start,%object
++__hot_data_start:
++  .quad 0
++.size __hot_data_start,0
++.globl cold_item
++.type cold_item,%object
++cold_item:
++  .quad 7
++.size cold_item,.-cold_item
++.globl hot_item
++.type hot_item,%object
++hot_item:
++  .quad hot_item
++.size hot_item,.-hot_item
++.globl __hot_data_end
++.type __hot_data_end,%object
++__hot_data_end:
++  .quad 0
++.size __hot_data_end,0
++.section .note.GNU-stack,"",%progbits
+diff --git a/bolt/test/AArch64/adrp-reuse-pairs.s b/bolt/test/AArch64/adrp-reuse-pairs.s
+new file mode 100644
+index 000000000..0dd00a170
+--- /dev/null
++++ b/bolt/test/AArch64/adrp-reuse-pairs.s
+@@ -0,0 +1,56 @@
++## The first ADD would consume its own base too soon. Keep the page in the
++## last destination for both serial and interleaved materializations.
++# RUN: llvm-mc -g -filetype=obj -triple aarch64-unknown-linux-gnu %s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q,--no-relax -static
++# RUN: llvm-bolt %t.exe -o %t.out --aarch64-reuse-adrp --update-debug-sections
++# RUN: llvm-objdump -d -j .text %t.out | FileCheck %s
++# RUN: llvm-dwarfdump --verify %t.out
++
++  .section .rodata,"a",@progbits
++  .p2align 12
++array:
++  .quad 0, 1, 2
++  .space 4072
++  .quad 3
++  .text
++  .globl _start
++  .type _start, %function
++_start:
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: add x8, x9, #0x8
++# CHECK-NEXT: add x9, x9, #0x10
++  adrp x8, array+8
++  add x8, x8, :lo12:array+8
++  adrp x9, array+16
++  add x9, x9, :lo12:array+16
++
++# CHECK-NEXT: adrp x4,
++# CHECK-NEXT: add x3, x4, #0x10
++# CHECK-NEXT: add x4, x4, #0x8
++  adrp x3, array+16
++  adrp x4, array+8
++  add x3, x3, :lo12:array+16
++  add x4, x4, :lo12:array+8
++
++## Different pages, despite the common symbol.
++# CHECK-NEXT: adrp x5,
++# CHECK-NEXT: add x5, x5,
++# CHECK-NEXT: adrp x6,
++# CHECK-NEXT: add x6, x6,
++  adrp x5, array
++  add x5, x5, :lo12:array
++  adrp x6, array+4096
++  add x6, x6, :lo12:array+4096
++
++## Do not lose the first page value when the ADD has a distinct output.
++# CHECK-NEXT: adrp x1,
++# CHECK-NEXT: add x2, x1,
++# CHECK-NEXT: adrp x3,
++# CHECK-NEXT: add x4, x3,
++  adrp x1, array
++  add x2, x1, :lo12:array
++  adrp x3, array+8
++  add x4, x3, :lo12:array+8
++  ret
++  .size _start, .-_start
+diff --git a/bolt/test/AArch64/adrp-reuse.s b/bolt/test/AArch64/adrp-reuse.s
+new file mode 100644
+index 000000000..e8336ca47
+--- /dev/null
++++ b/bolt/test/AArch64/adrp-reuse.s
+@@ -0,0 +1,102 @@
++## Reuse only proven, live data pages. Keep the low 12 bits of each address.
++# RUN: llvm-mc -filetype=obj -triple aarch64-unknown-linux-gnu %s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q,--no-relax -static
++# RUN: llvm-bolt %t.exe -o %t.default
++# RUN: llvm-objdump -d -j .text %t.default | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe -o %t.on --aarch64-reuse-adrp | FileCheck %s --check-prefix=COUNT
++# RUN: llvm-objdump -d -j .text %t.on | FileCheck %s
++# RUN: llvm-bolt %t.exe -o %t.off --aarch64-reuse-adrp=0
++# RUN: llvm-objcopy --dump-section .text=%t.default.text %t.default
++# RUN: llvm-objcopy --dump-section .text=%t.off.text %t.off
++# RUN: cmp %t.default.text %t.off.text
++
++# COUNT: BOLT-INFO: removed 2 redundant ADRP instructions (1 same register, 1 forwarded, 0 paired)
++
++  .section .rodata,"a",@progbits
++  .p2align 12
++first:
++  .quad 1
++second:
++  .quad 2
++  .space 4080
++  .quad 3
++
++  .text
++  .globl _start
++  .type _start, %function
++_start:
++# OFF-LABEL: <_start>:
++# OFF-NEXT: adrp x9,
++# OFF-NEXT: ldr x0, [x9]
++# OFF-NEXT: adrp x9,
++# OFF-NEXT: ldr x1, [x9, #0x8]
++# OFF-NEXT: adrp x10,
++# OFF-NEXT: add x10, x10, #0x8
++# CHECK-LABEL: <_start>:
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: ldr x0, [x9]
++# CHECK-NEXT: ldr x1, [x9, #0x8]
++# CHECK-NEXT: add x10, x9, #0x8
++  adrp x9, first
++  ldr x0, [x9, :lo12:first]
++  adrp x9, second
++  ldr x1, [x9, :lo12:second]
++  adrp x10, second
++  add x10, x10, :lo12:second
++
++## The low word aliases the whole address. An addend can change the page.
++# CHECK-NEXT: mov w9,
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: adrp x9,
++  mov w9, #1
++  adrp x9, first
++  adrp x9, first+4096
++
++## A different ADD destination leaves the intermediate value observable.
++# CHECK-NEXT: adrp x11,
++# CHECK-NEXT: add x12, x11,
++# CHECK-NEXT: bl
++# CHECK-NEXT: adrp x11,
++  adrp x11, first+4096
++  add x12, x11, :lo12:first+4096
++  bl helper
++  adrp x11, first+4096
++  cbz x0, .Ljoin
++  mov x11, x0
++.Ljoin:
++# CHECK: adrp x11,
++# CHECK-NEXT: ret
++  adrp x11, first+4096
++  ret
++  .size _start, .-_start
++
++  .type helper, %function
++helper:
++  mov x11, x0
++  ret
++  .size helper, .-helper
++
++## A write to XZR produces no usable base. A post-indexed load changes
++## its base, and the layout pass may still move the target of a code reference.
++  .type barriers, %function
++barriers:
++# CHECK-LABEL: <barriers>:
++# CHECK-NEXT: adrp xzr,
++# CHECK-NEXT: adrp x8,
++# CHECK-NEXT: add x8, x8,
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: ldr x0, [x9], #0x8
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: adrp x9,
++# CHECK-NEXT: ret
++  adrp xzr, first
++  adrp x8, second
++  add x8, x8, :lo12:second
++  adrp x9, first
++  ldr x0, [x9], #8
++  adrp x9, second
++  adrp x9, _start
++  adrp x9, _start
++  ret
++  .size barriers, .-barriers
